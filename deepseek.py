@@ -174,6 +174,9 @@ def mtok(m):
     return (n + len(json.dumps(m.get("tool_calls") or "")) + 16) // 4
 
 
+IMG_SIG = [(b"\x89PNG", "image/png"), (b"\xff\xd8\xff", "image/jpeg"), (b"GIF8", "image/gif"), (b"RIFF", "image/webp"), (b"BM", "image/bmp")]
+
+
 def heal(msgs):
     out, need = [], []
     for m in msgs:
@@ -293,7 +296,16 @@ class Tools:
         return t[:max_chars] + ("\n…[truncated]" if len(t) > max_chars else "")
 
     def Read(s, file_path, offset=1, limit=2000):
-        lines = open(s.path(file_path), errors="replace").read().splitlines()
+        p = s.path(file_path)
+        head = open(p, "rb").read(16)
+        mt = next((m for sig, m in IMG_SIG if head.startswith(sig)), None)
+        if mt:
+            if os.path.getsize(p) > 15_000_000:
+                raise ValueError("image over 15 MB")
+            return {"text": f"Image {p} ({os.path.getsize(p) // 1024} KB) attached", "images": [f"data:{mt};base64,{base64.b64encode(open(p, 'rb').read()).decode()}"]}
+        if b"\0" in open(p, "rb").read(8192):
+            raise ValueError(f"{p} is binary; inspect it with Bash (file, xxd, strings) or the rea tool")
+        lines = open(p, errors="replace").read().splitlines()
         return "\n".join(f"{i:6}\t{l}" for i, l in enumerate(lines[offset - 1:offset - 1 + limit], offset)) or "(empty file)"
 
     def Write(s, file_path, content):
@@ -2200,6 +2212,10 @@ class UI:
                         out = fn(**args)
                 else:
                     out = fn(**args)
+                if isinstance(out, dict):
+                    out, imgs = out["text"], out["images"]
+                    if s.conf["model"] == "deepseek-v4-pro":
+                        out, imgs = out.replace("attached", "not shown: DeepSeek V4 Pro has no vision; ask the user to /model deepseek-flash"), []
                 if name in ("WebSearch", "WebFetch") and s.tools.ds:
                     s.cost += 0.00075
             b.update(status="ok", out=out)
@@ -2311,6 +2327,10 @@ def selftest():
            {"id": "2", "function": {"name": "Read", "arguments": "{}"}},
            {"id": "3", "function": {"name": "Bash", "arguments": "3"}}]
     assert UI.execute_calls(Y(), tcs) == {"1": "Bash", "2": "Read", "3": "Bash"} and seen == ["1", "3"]
+    png = f"/tmp/ds-selftest-{os.getpid()}.png"
+    open(png, "wb").write(b"\x89PNG\r\n\x1a\n" + b"\0" * 8)
+    assert Tools().Read(png)["images"][0].startswith("data:image/png;base64,")
+    os.remove(png)
     assert tool_content({"text": "x", "images": ["data:image/png;base64,a"]})[1]["type"] == "image_url"
     assert pretty("deepseek-ai/DeepSeek-R1-0528") == "DeepSeek R1"
     assert pretty("deepseek/deepseek-v4-flash:thinking") == "DeepSeek V4 Flash Thinking"
