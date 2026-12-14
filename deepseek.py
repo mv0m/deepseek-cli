@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import base64, shlex, datetime, glob, random, html, json, queue, shutil, mimetypes, math, os, platform, re, signal, subprocess, sys, threading, time
+import base64, contextlib, shlex, datetime, glob, random, html, json, queue, shutil, mimetypes, math, os, platform, re, signal, subprocess, sys, threading, time
 import urllib.parse
 import requests
 from prompt_toolkit.application import Application, get_app
@@ -23,13 +23,35 @@ BLUE, LBLUE, GREEN, RED, AMBER, PURPLE = "#4d6bfe", "#a9b8ff", "#4caf50", "#ff6b
 DIM, HINT = "fg:#8a8a8a", "fg:#666666 italic"
 MODES = [("⏵⏵ ", "bypass permissions on", f"fg:{RED}"), ("⏸ ", "plan mode on", f"fg:{LBLUE}")]
 CMDS = [("/model", "Switch DeepSeek model"), ("/mcp", "MCP servers · add <name> <cmd|url> · remove <name> · import"),
-        ("/plugin", "Plugins · install <git-url|path> · remove <name> · import"), ("/clear", "Clear conversation history"),
+        ("/plugin", "Plugins · install <git-url|path> · remove <name> · import"), ("/clear", "Delete this chat for good and start fresh"), ("/rename", "Rename this chat · /rename <name>"),
         ("/compact", "Summarize the conversation to free context"),
         ("/new", "Start a new chat (the current one is saved for /resume)"),
         ("/resume", "Resume a previous chat with its cost and tokens"),
         ("/commit", "Commit current changes with a message written from the diff · /commit <hint>"), ("/cost", "Show token usage"), ("/usage", "Lifetime tokens, cost and how much ran in peak hours"),
-        ("/pet", "Toggle the whale · /pet <holiday|season> to preview, /pet today"), ("/help", "Show commands and shortcuts"), ("/exit", "Quit")]
-VERB = {"ExitPlanMode": ("presented", "plan"), "Agent": ("launched", "agent"), "WebSearch": ("ran", "web search"), "WebFetch": ("fetched", "page"), "Bash": ("ran", "shell command"), "Read": ("read", "file"), "Write": ("wrote", "file"), "Edit": ("edited", "file")}
+        ("/pet", "Toggle the whale · /pet <holiday|season> to preview, /pet today"), ("/cua", "Computer use (desktop control) · /cua on|off"),
+        ("/help", "Show commands and shortcuts"), ("/exit", "Quit")]
+VERB = {"ExitPlanMode": ("presented", "plan"), "Agent": ("launched", "agent"), "WebSearch": ("ran", "web search"), "WebFetch": ("fetched", "page"), "Bash": ("ran", "shell command"), "Read": ("read", "file"), "Write": ("wrote", "file"), "Edit": ("edited", "file"), "Computer": ("used", "computer")}
+CUA_ACTIONS = {
+    "get_desktop_state": "full-display screenshot; desktop coordinates are in these pixels",
+    "get_screen_size": "display size in points + scale (prefer get_desktop_state screenshot pixels for coordinates)",
+    "list_windows": "top-level windows: pid, window_id, title, bounds",
+    "list_apps": "running and installed apps with pid/launch_path",
+    "get_window_state": "args pid, window_id — AT-SPI tree with element_index/element_token + screenshot",
+    "launch_app": "args name or launch_path or urls",
+    "click": "args pid + element_token (preferred) or window_id + x + y; optional button, delivery_mode",
+    "double_click": "same targets as click",
+    "right_click": "same targets as click",
+    "type_text": "args pid + text; optional element_token, delivery_mode, scope",
+    "press_key": "args pid + key; optional modifiers",
+    "hotkey": "args pid + keys list e.g. ['ctrl','c']",
+    "scroll": "args pid, direction up/down/left/right; optional amount, by",
+    "drag": "args from_x, from_y, to_x, to_y; optional pid, window_id, button",
+    "move_cursor": "args x, y or target; scope desktop moves the real pointer",
+    "zoom": "args window_id, x1, y1, x2, y2, pid — cropped screenshot",
+    "set_value": "args pid, value, element_token or snapshot_id + element_index + window_id",
+    "clipboard_read": "args include_text",
+    "clipboard_write": "args text or image_path or file_path",
+}
 SHOWN = lambda n: f"{n.split('__')[1]} - {n.split('__', 2)[2]} (MCP)" if n.startswith("mcp__") and n.count("__") >= 2 else n
 PRUNE_MARKER = "\n\n[... tool result middle pruned ...]\n\n"
 COMPACT_INSTRUCTION = """You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task.
@@ -83,13 +105,17 @@ ACTS = [(r"\b(pytest|unittest|test|jest|vitest|cargo test|go test|--selftest|che
         (r"\b(make|cmake|cargo build|gcc|g\+\+|clang|tsc|npm run build|ninja)\b", "Building"),
         (r"\b(python3?|node|bash|sh|\./)\S*", "Running"), (r"\b(grep|rg|find|ls|cat|head|tail|tree|wc)\b", "Exploring")]
 TOOL_ACT = {"Write": "Coding", "Edit": "Coding", "Read": "Reading", "WebSearch": "Searching", "WebFetch": "Browsing",
-            "Agent": "Delegating", "ExitPlanMode": "Planning", "Skill": "Learning"}
+            "Agent": "Delegating", "ExitPlanMode": "Planning", "Skill": "Learning", "Computer": "Controlling"}
 
 
 def action(name, args=""):
     if name == "Bash":
         return next((v for p, v in ACTS if re.search(p, str(args))), "Running")
     return TOOL_ACT.get(name) or ("Reversing" if "rea" in name.lower() else "Working")
+
+
+def num(n):
+    return f"{n / 1e6:.1f}M" if n >= 1e6 else f"{n / 1e3:.1f}k"
 
 
 def ask_sudo():
@@ -146,6 +172,28 @@ def mtok(m):
     c = m.get("content")
     n = sum(len(p.get("text", "")) + 3000 * (p.get("type") == "image_url") for p in c) if isinstance(c, list) else len(str(c or ""))
     return (n + len(json.dumps(m.get("tool_calls") or "")) + 16) // 4
+
+
+def heal(msgs):
+    out, need = [], []
+    for m in msgs:
+        if need and not (m.get("role") == "tool" and m.get("tool_call_id") in need):
+            out += [{"role": "tool", "tool_call_id": i, "content": "error: no result (interrupted)"} for i in need]
+            need = []
+        if m.get("role") == "tool":
+            if m.get("tool_call_id") not in need:
+                continue
+            need.remove(m["tool_call_id"])
+        out.append(m)
+        if m.get("role") == "assistant" and m.get("tool_calls"):
+            need = [tc["id"] for tc in m["tool_calls"]]
+    return out + [{"role": "tool", "tool_call_id": i, "content": "error: no result (interrupted)"} for i in need]
+
+
+def tool_content(x):
+    if not isinstance(x, dict):
+        return x
+    return [{"type": "text", "text": x["text"]}] + [{"type": "image_url", "image_url": {"url": u}} for u in x.get("images", [])]
 
 
 def pretty(m):
@@ -352,6 +400,15 @@ class Mcp:
         if res.get("isError"):
             raise RuntimeError(out)
         return out or json.dumps(res.get("structuredContent", "(no output)"))
+
+    def call_raw(s, tool, args):
+        res = s.rpc("tools/call", {"name": tool, "arguments": args}, timeout=900)
+        content = res.get("content", [])
+        out = "\n".join(c.get("text", "") for c in content if c.get("type") == "text" and c.get("text"))
+        imgs = [f"data:{c.get('mimeType') or 'image/png'};base64,{c.get('data')}" for c in content if c.get("type") == "image" and c.get("data")]
+        if res.get("isError"):
+            raise RuntimeError(out or "computer use action failed")
+        return out or json.dumps(res.get("structuredContent", "(no output)")), imgs
 
     def stop(s):
         if s.proc and s.proc.poll() is None:
@@ -909,7 +966,8 @@ def clean(s):
 
 def tool_label(b):
     a = b["args"]
-    v = str(a.get("description") or a.get("command") or a.get("file_path") or a.get("query") or a.get("url") or a.get("skill") or (json.dumps(a) if a else "")).replace("\n", " ")
+    v = (f"{a.get('action', '')} {json.dumps(a.get('args') or {})}" if b["name"] == "Computer" else
+         str(a.get("description") or a.get("command") or a.get("file_path") or a.get("query") or a.get("url") or a.get("skill") or (json.dumps(a) if a else ""))).replace("\n", " ")
     return v[:300] + ("…" if len(v) > 300 else "")
 
 
@@ -1032,9 +1090,10 @@ class UI:
         s.mode, s.busy, s.cancel, s.ask, s.unseen, s.show_pet, s.send_reasoning = 0, False, False, None, False, True, False
         s.ctx = s.out_total = s.tok = s.ntools = s.menu_i = s.turns = s.tot_tokens = s.prompt_total = s.cache_total = 0
         s.cost = s.live = s.turn_cost0 = s.last_cost = s.agent = 0.0
-        s.sid = time.strftime("%Y%m%d-%H%M%S")
+        s.sid, s.name = time.strftime("%Y%m%d-%H%M%S"), ""
         s.prices, s.picker, s.no_effort, s.agents, s.pet_day = {}, None, False, 0, None
-        s.descs = {"deepseek-flash": "V4.1-Flash-1017 · fast, vision, 1M context", "deepseek-v4-pro": "V4-Pro-0813 · strongest, for hard tasks"}
+        s.cua_mcp, s.cua_lock, s.path_locks, s.lock_mu = None, threading.Lock(), {}, threading.Lock()
+        s.descs = {"deepseek-flash": "V4.1-Flash-1214 · fast, vision, 1M context", "deepseek-v4-pro": "V4-Pro-0813 · strongest, for hard tasks"}
         s.t0, s.phase, s.images, s.img_n, s.req0 = 0.0, "", {}, 0, 0
         s.pet = {"kind": "hi", "since": time.time(), "line": "", "detail": ""}
         s.stats_path = f"{HOME}/stats.json"
@@ -1053,6 +1112,8 @@ class UI:
         threading.Thread(target=s.load_models, daemon=True).start()
         s.servers, s.ext, s.mcp_tools = {}, {}, {}
         s.load_ext()
+        if s.conf.get("cua"):
+            threading.Thread(target=s.warm_cua, daemon=True).start()
 
     # ----- state helpers
     def set_pet(s, kind, line="", detail=""):
@@ -1073,11 +1134,60 @@ class UI:
             s.models = sorted(m["id"] for m in data if "deepseek" in m["id"].lower())
             s.prices = {m["id"]: m["pricing"] for m in data if isinstance(m.get("pricing"), dict)}
             s.descs.update({m["id"]: m["description"] for m in data if m.get("description")})
+            for m in data:
+                badge = (((m.get("client_metadata") or {}).get("deepseek-harness") or {}).get("badge") or {}).get("text")
+                if badge and m["id"] in s.descs:
+                    s.descs[m["id"]] = re.sub(r"(?<=-)\d{4}\b", badge, s.descs[m["id"]], count=1)
         except (requests.RequestException, ValueError):
             pass
 
     def official(s):
         return "api.deepseek.com" in s.conf["base"]
+
+    def ensure_cua(s):
+        with s.cua_lock:
+            if s.cua_mcp and not s.cua_mcp.err:
+                return s.cua_mcp
+            if s.cua_mcp:
+                s.cua_mcp.stop()
+                s.cua_mcp = None
+            exe = shutil.which("cua-driver") or next((p for p in sorted(glob.glob(os.path.expanduser("~/.hermes/tools/cua-driver-*/cua-driver")), reverse=True)
+                                                      if os.access(p, os.X_OK)), "")
+            if not exe:
+                raise RuntimeError("cua-driver not found (install cua-driver or set PATH)")
+            m = Mcp("cua", {"command": exe, "args": ["mcp"], "env": {"CUA_DRIVER_RS_TELEMETRY_ENABLED": "0", "CUA_DRIVER_RS_ENABLE_WAYLAND": "1"}})
+            m.start()
+            if m.err:
+                raise RuntimeError(f"cua-driver failed to start: {m.err}")
+            s.cua_mcp = m
+            return m
+
+    def warm_cua(s):
+        try:
+            s.ensure_cua()
+        except Exception:
+            pass
+
+    def computer(s, args):
+        act = str(args.get("action") or "")
+        if act not in CUA_ACTIONS:
+            raise ValueError(f"unknown Computer action {act!r}; valid: {', '.join(CUA_ACTIONS)}")
+        a = args.get("args") or {}
+        if isinstance(a, str):
+            a = json.loads(a)
+        if not isinstance(a, dict):
+            raise ValueError("args must be a JSON object")
+        m = s.ensure_cua()
+        if act not in {t["name"] for t in m.tools}:
+            raise ValueError(f"Computer action {act} is not provided by this cua-driver")
+        text, imgs = m.call_raw(act, a)
+        if len(text) > 40000:
+            text = text[:20000] + "\n…[truncated]…\n" + text[-15000:]
+        return text, imgs[:2]
+
+    def path_lock(s, p):
+        with s.lock_mu:
+            return s.path_locks.setdefault(p, threading.Lock())
 
     def model_price(s):
         p = s.prices.get(s.conf["model"])
@@ -1192,7 +1302,12 @@ class UI:
         if s.ask:
             a = s.ask
             out = [[(f"fg:{BLUE}", "─" * cols)], [("bold", f" {a['title']}")], []]
-            out += [[(f"fg:{LBLUE} bold" if i == a["i"] else "", (" ❯ " if i == a["i"] else "   ") + f"{i + 1}. {o}")] for i, o in enumerate(a["opts"])]
+            for i, o in enumerate(a["opts"]):
+                o, meta = o if isinstance(o, tuple) else (o, "")
+                w = cols - len(meta) - 10
+                o = o if len(o) <= w else o[:w - 1] + "…"
+                out.append([(f"fg:{LBLUE} bold" if i == a["i"] else "", (" ❯ " if i == a["i"] else "   ") + f"{i + 1}. {o:<{w}}", s.ask_click(i)),
+                            (DIM, meta, s.ask_click(i))])
             return s.join(out)
         if s.picker:
             return s.join(s.picker_rows(cols))
@@ -1483,22 +1598,23 @@ class UI:
             s.conf["model"] = arg
             save_conf(s.conf)
             s.note(f"Set model to {pretty(arg)} ({arg})")
-        elif cmd in ("/new", "/resume"):
+        elif cmd in ("/new", "/resume", "/clear"):
             if s.busy:
                 return s.note("Busy; try again when the turn ends")
+            if cmd == "/clear":
+                with contextlib.suppress(OSError):
+                    os.remove(f"{SESSIONS}/{s.sid}.json")
+                s.msgs = []
             s.save_session()
-            if cmd == "/new":
+            if cmd != "/resume":
                 return s.load_session({})
-            got = sorted(glob.glob(f"{SESSIONS}/*.json"), key=os.path.getmtime, reverse=True)
-            got = [json.load(open(f)) for f in got if os.path.basename(f) != f"{s.sid}.json"][:9]
-            if not got:
-                return s.note("No previous chats")
-            ago = lambda t: f"{int((time.time() - t) // 86400)}d" if time.time() - t > 86400 else f"{int((time.time() - t) // 3600)}h" if time.time() - t > 3600 else f"{int((time.time() - t) // 60)}m"
-            opts = [f"{g['title'][:50]} · ${g['cost']:.4f} · {g['tot_tokens'] / 1000:.1f}k tok · {ago(g['t'])} ago" for g in got] + ["Cancel"]
-            threading.Thread(target=lambda: (lambda i: i < len(got) and s.load_session(got[i]))(s.request("Resume which chat?", opts)), daemon=True).start()
-        elif cmd == "/clear":
-            s.blocks, s.msgs, s.ctx, s.images, s.img_n = [{"k": "header"}], [], 0, {}, 0
-            s.set_pet("hi")
+            threading.Thread(target=s.resume_menu, daemon=True).start()
+        elif cmd == "/rename":
+            if not arg.strip():
+                return s.note("Usage: /rename <name>")
+            s.name = arg.strip()
+            s.save_session()
+            s.note(f"Renamed to {s.name}")
         elif cmd == "/compact":
             if s.busy or not s.msgs:
                 return s.note("Nothing to compact" if not s.msgs else "Busy; try again when the turn ends")
@@ -1526,6 +1642,25 @@ class UI:
                 s.note("usage: /pet [" + "|".join(PET_DEMO) + "|today]")
             else:
                 s.show_pet = not s.show_pet
+        elif cmd == "/cua":
+            if arg in ("on", "off"):
+                s.conf["cua"] = arg == "on"
+                save_conf(s.conf)
+                if arg == "on":
+                    try:
+                        n = len(s.ensure_cua().tools)
+                        s.note(f"Computer use on · cua-driver · {len(CUA_ACTIONS)} actions")
+                    except Exception as e:
+                        s.conf["cua"] = False
+                        save_conf(s.conf)
+                        s.note(f"Computer use failed: {e}", f"fg:{RED}")
+                else:
+                    if s.cua_mcp:
+                        s.cua_mcp.stop()
+                        s.cua_mcp = None
+                    s.note("Computer use off")
+            else:
+                s.note(f"Computer use is {'on' if s.conf.get('cua') else 'off'} · /cua on|off")
         elif cmd == "/help":
             s.note("\n".join(f"{c:<10} {d}" for c, d in CMDS) +
                    "\n\nenter send · alt+enter / ctrl+j newline · shift+tab permission mode · esc interrupt"
@@ -1588,6 +1723,12 @@ class UI:
         if s.mode == 1:
             extra.append(spec("ExitPlanMode", "Present your finished plan to the user for approval. Call only after investigating thoroughly.",
                               ["plan"], plan=("string", "the complete step-by-step plan in markdown")))
+        if s.conf.get("cua"):
+            extra.append(spec("Computer", "Control the user's desktop (vision-based Computer Use via cua-driver). Call with action and an args object. "
+                              "Screenshots return as images you can see. Actions:\n" + "\n".join(f"- {k}: {v}" for k, v in CUA_ACTIONS.items()) +
+                              "\nStart with get_desktop_state or get_window_state, then act. Prefer element_token from get_window_state; "
+                              "if background input fails, retry with delivery_mode foreground.", ["action"],
+                              action=("string", "action name"), args=("object", "arguments object for the action")))
         return SPECS + extra
 
     def mcp_cmd(s, arg):
@@ -1653,17 +1794,33 @@ class UI:
             rows.append(f"{plug}  {k.count('skill')} skills · {k.count('command')} commands")
         s.note("\n".join(rows) or "No plugins · /plugin install <git-url|path> or /plugin import")
 
+    def resume_menu(s):
+        ago = lambda t: f"{int((time.time() - t) // 86400)}d" if time.time() - t > 86400 else f"{int((time.time() - t) // 3600)}h" if time.time() - t > 3600 else f"{int((time.time() - t) // 60)}m"
+        while True:
+            got = sorted(glob.glob(f"{SESSIONS}/*.json"), key=os.path.getmtime, reverse=True)
+            got = [json.load(open(f)) for f in got if os.path.basename(f) != f"{s.sid}.json"][:9]
+            if not got:
+                return s.note("No previous chats")
+            title = lambda g: re.sub(r"\s+", " ", g["title"]).lstrip("# ").strip() or "chat"
+            opts = [(title(g), f"{ago(g['t']) + ' ago':>8}  {num(g['tot_tokens']):>7} tok  {'$' + format(g['cost'], '.4f'):>9}") for g in got] + ["Cancel"]
+            i = s.request("Resume which chat? (right-click to delete)", opts, rclick=True)
+            if not isinstance(i, tuple):
+                return i < len(got) and s.load_session(got[i])
+            if i[1] < len(got) and s.request(f"Delete “{title(got[i[1]])[:60]}” for good?", ["Delete", "Cancel"]) == 0:
+                with contextlib.suppress(OSError):
+                    os.remove(f"{SESSIONS}/{got[i[1]]['id']}.json")
+
     def save_session(s):
         if not s.msgs:
             return
-        title = next((b["text"] for b in s.blocks if b["k"] == "user"), "chat")
+        title = s.name or next((b["text"] for b in s.blocks if b["k"] == "user"), "chat")
         os.makedirs(SESSIONS, exist_ok=True)
         with open(os.open(f"{SESSIONS}/{s.sid}.json", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
-            json.dump({"id": s.sid, "title": title, "t": time.time(), "cwd": s.tools.cwd, "blocks": s.blocks, "msgs": s.msgs,
+            json.dump({"id": s.sid, "title": title, "name": s.name, "t": time.time(), "cwd": s.tools.cwd, "blocks": s.blocks, "msgs": s.msgs,
                        **{k: getattr(s, k) for k in SAVED}}, f, default=str)
 
     def load_session(s, g):
-        s.sid = g.get("id") or time.strftime("%Y%m%d-%H%M%S")
+        s.sid, s.name = g.get("id") or time.strftime("%Y%m%d-%H%M%S"), g.get("name", "")
         s.blocks, s.msgs = g.get("blocks") or [{"k": "header"}], g.get("msgs", [])
         for k in SAVED:
             setattr(s, k, g.get(k, 0))
@@ -1768,7 +1925,9 @@ class UI:
                    "The user did NOT grant sudo: never run sudo; if root is needed, give the user the exact command to run. ") +
                 f"Git: commit only when asked; never push, force-push, reset --hard, rebase, amend, delete branches or skip hooks unless the user "
                 f"explicitly asks; never commit secrets; if on the default branch and asked to commit work, that is fine, but ask before pushing.\nWorking directory: {s.tools.cwd}\nOS: {platform.platform()}\n"
-                f"Date: {datetime.date.today()}" + "".join(f"\n\nMCP {n}: {m.guide.get('instructions')}" for n, m in s.servers.items() if m.tools and m.guide.get("instructions")) + ("\n\nPLAN MODE IS ON. Think thoroughly and do not modify anything: no Write or Edit, "
+                f"Date: {datetime.date.today()}" + (" Computer use is ON: the Computer tool can see and control the user's desktop (screenshots come back as images). "
+                "Use it when the user asks to operate GUI apps or the screen; inspect first, verify after acting." if s.conf.get("cua") else "") +
+                "".join(f"\n\nMCP {n}: {m.guide.get('instructions')}" for n, m in s.servers.items() if m.tools and m.guide.get("instructions")) + ("\n\nPLAN MODE IS ON. Think thoroughly and do not modify anything: no Write or Edit, "
                 "and Bash only for read-only inspection. Investigate the problem completely (code, docs, web), work out the root cause or "
                 "the full design, then call ExitPlanMode with a detailed step-by-step plan." if s.mode == 1 else ""))
 
@@ -1813,18 +1972,9 @@ class UI:
                     s.msgs.append(msg)
                 if s.cancel or not msg.get("tool_calls"):
                     break
-                res = {}
-                par = [threading.Thread(target=lambda tc=tc: res.__setitem__(tc["id"], s.execute(tc["function"])))
-                       for tc in msg["tool_calls"] if tc["function"]["name"] == "Agent"]
-                for t in par:
-                    t.start()
+                res = s.execute_calls(msg["tool_calls"])
                 for tc in msg["tool_calls"]:
-                    if tc["function"]["name"] != "Agent":
-                        res[tc["id"]] = s.execute(tc["function"])
-                for t in par:
-                    t.join()
-                for tc in msg["tool_calls"]:
-                    s.msgs.append({"role": "tool", "tool_call_id": tc["id"], "content": res[tc["id"]]})
+                    s.msgs.append({"role": "tool", "tool_call_id": tc["id"], "content": tool_content(res.get(tc["id"], "error: tool produced no result"))})
                 while s.queue and not s.cancel and isinstance(s.queue[0], str):
                     s.user_msg(s.queue.pop(0), pre="[Sent by the user while you were working. Take it into account from here on: "
                                "adjust the current task if it changes it, otherwise finish what you are doing and then handle it.]\n")
@@ -1837,6 +1987,7 @@ class UI:
         s.finish(failed)
 
     def stream(s):
+        s.msgs[:] = heal(s.msgs)
         body = {"model": s.conf["model"], "messages": [{"role": "system", "content": s.system()}] + s.msgs,
                 "tools": s.specs(), "stream": True, "stream_options": {"include_usage": True}}
         eff = "max" if s.mode == 1 else s.conf.get("effort")
@@ -1963,10 +2114,30 @@ class UI:
                 if not m.get("tool_calls"):
                     return re.sub(r"(?s)<think>.*?</think>", "", m.get("content") or "").strip() or "(no report)"
                 for tc in m["tool_calls"]:
-                    msgs.append({"role": "tool", "tool_call_id": tc["id"], "content": s.execute(tc["function"], b)})
+                    msgs.append({"role": "tool", "tool_call_id": tc["id"], "content": tool_content(s.execute(tc["function"], b))})
             return "sub-agent stopped after 60 steps"
         finally:
             s.agents -= 1
+
+    def execute_calls(s, tcs):
+        res = {}
+
+        def work(tc):
+            res[tc["id"]] = s.execute(tc["function"])
+
+        seq = [tc for tc in tcs if tc["function"]["name"] == "Bash"]
+        par = [tc for tc in tcs if tc["function"]["name"] not in ("Bash", "ExitPlanMode")]
+        last = [tc for tc in tcs if tc["function"]["name"] == "ExitPlanMode"]
+        ts = [threading.Thread(target=work, args=(tc,)) for tc in par]
+        for t in ts:
+            t.start()
+        for tc in seq:
+            res[tc["id"]] = s.execute(tc["function"])
+        for t in ts:
+            t.join()
+        for tc in last:
+            res[tc["id"]] = s.execute(tc["function"])
+        return res
 
     def execute(s, fn, parent=None):
         name = fn["name"]
@@ -1977,8 +2148,9 @@ class UI:
         else:
             bad = None
         b = {"k": "tool", "name": name, "args": args, "out": "", "status": "run"}
-        s.ntools += 1
-        s.today += 1
+        with s.lock_mu:
+            s.ntools += 1
+            s.today += 1
         if parent:
             parent["out"] += f"{SHOWN(name)}({tool_label(b)[:90]})\n"
             s.app.invalidate()
@@ -1995,6 +2167,7 @@ class UI:
         if s.mode == 1 and name in ("Write", "Edit"):
             b.update(status="err", out="Blocked: plan mode is read-only")
             return "Plan mode is on: do not modify anything. Finish investigating, then call ExitPlanMode with your full plan."
+        imgs = []
         try:
             if name == "ExitPlanMode":
                 s.add({"k": "text", "text": "**Plan**\n\n" + args.get("plan", "")})
@@ -2014,20 +2187,32 @@ class UI:
                 if not v:
                     raise ValueError(f"unknown skill {args.get('skill')}")
                 out = v[1] + (f"\n\nBase directory for this skill: {v[3]}" if v[3] else "") + (f"\n\nARGUMENTS: {args['args']}" if args.get("args") else "")
+            elif name == "Computer":
+                if not s.conf.get("cua"):
+                    raise RuntimeError("Computer use is off; run /cua on first")
+                out, imgs = s.computer(args)
+                if imgs:
+                    out += f"\n[{len(imgs)} screenshot image{'s' if len(imgs) != 1 else ''}]"
             else:
-                out = getattr(s.tools, name)(**args)
+                fn = getattr(s.tools, name)
+                if name in ("Read", "Write", "Edit") and args.get("file_path"):
+                    with s.path_lock(s.tools.path(args["file_path"])):
+                        out = fn(**args)
+                else:
+                    out = fn(**args)
                 if name in ("WebSearch", "WebFetch") and s.tools.ds:
                     s.cost += 0.00075
             b.update(status="ok", out=out)
         except Exception as e:
-            out = f"Error: {e}"
+            out, imgs = f"Error: {e}", []
             b.update(status="err", out=str(e) if s.cancel is False else "Interrupted")
         s.app.invalidate()
-        return out if len(out) < 40000 else out[:20000] + "\n…[truncated]…\n" + out[-15000:]
+        out = out if len(out) < 40000 else out[:20000] + "\n…[truncated]…\n" + out[-15000:]
+        return {"text": out, "images": imgs} if imgs else out
 
-    def request(s, title, opts):
+    def request(s, title, opts, rclick=False):
         ev = threading.Event()
-        s.ask = {"title": title, "opts": opts, "i": 0, "ev": ev, "ans": len(opts) - 1}
+        s.ask = {"title": title, "opts": opts, "i": 0, "ev": ev, "ans": len(opts) - 1, "rclick": rclick}
         s.set_pet("needs", title)
         s.app.invalidate()
         while not ev.wait(0.2):
@@ -2036,6 +2221,18 @@ class UI:
         ans, s.ask = s.ask["ans"], None
         s.app.invalidate()
         return ans
+
+    def ask_click(s, i):
+        def h(e):
+            a = s.ask
+            if not a or e.event_type != MouseEventType.MOUSE_UP:
+                return NotImplemented
+            if e.button == MouseButton.RIGHT and a.get("rclick") and i < len(a["opts"]) - 1:
+                a["ans"] = ("del", i)
+                a["ev"].set()
+            elif e.button == MouseButton.LEFT:
+                s.answer(i)
+        return h
 
     def answer(s, i):
         if s.ask and i < len(s.ask["opts"]):
@@ -2089,8 +2286,32 @@ def selftest():
     assert [action("Bash", c) for c in ("pytest -q", "pip install x", "git commit -m a", "make", "ls -la", "python3 a.py")] == \
         ["Testing", "Installing", "Committing", "Building", "Exploring", "Running"]
     assert action("Edit") == "Coding" and action("mcp__rea__rea") == "Reversing"
+    a = {"role": "assistant", "content": "", "tool_calls": [{"id": "x"}, {"id": "y"}]}
+    t = lambda i: {"role": "tool", "tool_call_id": i, "content": "ok"}
+    u = {"role": "user", "content": "hi"}
+    assert [m.get("tool_call_id") for m in heal([a, t("x"), u])] == [None, "x", "y", None]
+    assert heal([a, t("x"), t("y"), u]) == [a, t("x"), t("y"), u] and heal([t("z"), u]) == [u] and len(heal([a])) == 3
     assert ZODIAC[2026 % 12] == "Horse" and mood(D(2027, 10, 31))[0] == "witch" and "sun" in mood(D(2027, 7, 1))[1]
-    assert pretty("deepseek/deepseek-v4.1-flash-1017-uncensored") == "DeepSeek V4.1 Flash Uncensored"
+    assert pretty("deepseek/deepseek-v4.1-flash-1214-uncensored") == "DeepSeek V4.1 Flash Uncensored"
+    bar = threading.Barrier(2, timeout=2)
+
+    class X:
+        execute = lambda self, fn: (bar.wait(), fn["name"])[1]
+    tcs = [{"id": "a", "function": {"name": "Read", "arguments": "{}"}},
+           {"id": "b", "function": {"name": "WebFetch", "arguments": "{}"}}]
+    assert UI.execute_calls(X(), tcs) == {"a": "Read", "b": "WebFetch"}
+    seen = []
+
+    class Y:
+        def execute(self, fn):
+            if fn["name"] == "Bash":
+                seen.append(fn["arguments"])
+            return fn["name"]
+    tcs = [{"id": "1", "function": {"name": "Bash", "arguments": "1"}},
+           {"id": "2", "function": {"name": "Read", "arguments": "{}"}},
+           {"id": "3", "function": {"name": "Bash", "arguments": "3"}}]
+    assert UI.execute_calls(Y(), tcs) == {"1": "Bash", "2": "Read", "3": "Bash"} and seen == ["1", "3"]
+    assert tool_content({"text": "x", "images": ["data:image/png;base64,a"]})[1]["type"] == "image_url"
     assert pretty("deepseek-ai/DeepSeek-R1-0528") == "DeepSeek R1"
     assert pretty("deepseek/deepseek-v4-flash:thinking") == "DeepSeek V4 Flash Thinking"
     assert [len("".join(t for _, t in l)) for l in wrap([("", "aaaa bbbb cccc")], 10, 2)] == [10, 6]
@@ -2120,3 +2341,5 @@ if __name__ == "__main__":
             ui.save_session()
             for m in ui.servers.values():
                 m.stop()
+            if ui.cua_mcp:
+                ui.cua_mcp.stop()
