@@ -12,7 +12,7 @@ from prompt_toolkit.layout import ConditionalContainer, HSplit, Layout, VSplit, 
 from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl, UIContent, UIControl
 from prompt_toolkit.layout.dimension import D
 from prompt_toolkit.layout.processors import Processor, Transformation
-from prompt_toolkit.mouse_events import MouseEventType
+from prompt_toolkit.mouse_events import MouseButton, MouseEventType
 from prompt_toolkit.styles import Style
 from prompt_toolkit.utils import get_cwidth
 
@@ -25,6 +25,8 @@ MODES = [("⏵⏵ ", "bypass permissions on", f"fg:{RED}"), ("⏸ ", "plan mode 
 CMDS = [("/model", "Switch DeepSeek model"), ("/mcp", "MCP servers · add <name> <cmd|url> · remove <name> · import"),
         ("/plugin", "Plugins · install <git-url|path> · remove <name> · import"), ("/clear", "Clear conversation history"),
         ("/compact", "Summarize the conversation to free context"),
+        ("/new", "Start a new chat (the current one is saved for /resume)"),
+        ("/resume", "Resume a previous chat with its cost and tokens"),
         ("/commit", "Commit current changes with a message written from the diff · /commit <hint>"), ("/cost", "Show token usage"), ("/usage", "Lifetime tokens, cost and how much ran in peak hours"),
         ("/pet", "Toggle the whale · /pet <holiday|season> to preview, /pet today"), ("/help", "Show commands and shortcuts"), ("/exit", "Quit")]
 VERB = {"ExitPlanMode": ("presented", "plan"), "Agent": ("launched", "agent"), "WebSearch": ("ran", "web search"), "WebFetch": ("fetched", "page"), "Bash": ("ran", "shell command"), "Read": ("read", "file"), "Write": ("wrote", "file"), "Edit": ("edited", "file")}
@@ -67,6 +69,44 @@ def save_conf(c):
         json.dump({k: v for k, v in c.items() if k != "key"}, f, indent=1)
 
 
+ALIASES = os.path.join(HOME, "aliases.sh")
+SUDO = False
+
+
+SESSIONS = os.path.join(HOME, "sessions")
+SAVED = ("ctx", "img_n", "out_total", "turns", "tot_tokens", "prompt_total", "cache_total", "cost", "last_cost", "agent")
+
+
+ACTS = [(r"\b(pytest|unittest|test|jest|vitest|cargo test|go test|--selftest|check)\b", "Testing"),
+        (r"\b(pip|npm|pnpm|yarn|apt|pacman|emerge|dnf|brew|cargo) (install|add|-S)\b|\bpip install", "Installing"),
+        (r"\bgit (commit|add|push)\b", "Committing"), (r"\bgit\b", "Gitting"),
+        (r"\b(make|cmake|cargo build|gcc|g\+\+|clang|tsc|npm run build|ninja)\b", "Building"),
+        (r"\b(python3?|node|bash|sh|\./)\S*", "Running"), (r"\b(grep|rg|find|ls|cat|head|tail|tree|wc)\b", "Exploring")]
+TOOL_ACT = {"Write": "Coding", "Edit": "Coding", "Read": "Reading", "WebSearch": "Searching", "WebFetch": "Browsing",
+            "Agent": "Delegating", "ExitPlanMode": "Planning", "Skill": "Learning"}
+
+
+def action(name, args=""):
+    if name == "Bash":
+        return next((v for p, v in ACTS if re.search(p, str(args))), "Running")
+    return TOOL_ACT.get(name) or ("Reversing" if "rea" in name.lower() else "Working")
+
+
+def ask_sudo():
+    global SUDO
+    if input("Give DeepSeek sudo for this session? [y/N] ").strip().lower() not in ("y", "yes"):
+        return
+    SUDO = subprocess.run(["sudo", "-v"]).returncode == 0
+    print("sudo granted" if SUDO else "sudo failed, continuing without it")
+
+    def keep():
+        while True:
+            time.sleep(60)
+            subprocess.run(["sudo", "-n", "-v"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if SUDO:
+        threading.Thread(target=keep, daemon=True).start()
+
+
 def export_key(key):
     env = os.path.join(HOME, "key.env")
     os.makedirs(HOME, exist_ok=True)
@@ -82,6 +122,11 @@ def export_key(key):
 
 def load_conf():
     c = json.load(open(CONF)) if os.path.exists(CONF) else {}
+    env = os.path.join(HOME, "key.env")
+    if not os.environ.get("DEEPSEEK_API_KEY") and os.path.exists(env):
+        got = shlex.split(open(env).read().partition("=")[2])
+        if got:
+            os.environ["DEEPSEEK_API_KEY"] = got[0]
     if c.get("key") and not os.environ.get("DEEPSEEK_API_KEY"):
         export_key(c["key"])
     if not os.environ.get("DEEPSEEK_API_KEY"):
@@ -146,9 +191,12 @@ class Tools:
             os.killpg(s.proc.pid, signal.SIGKILL)
 
     def Bash(s, command, timeout=120):
-        s.proc = subprocess.Popen(["bash", "-c", command + "\n__c=$?; printf '\\037%s' \"$PWD\"; exit $__c"], cwd=s.cwd,
+        if not os.path.exists(ALIASES) or re.search(r"\balias\b|bashrc|zshrc", command):
+            subprocess.run(["bash", "-ic", f"alias > {shlex.quote(ALIASES)}"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+        pre = f"shopt -s expand_aliases; . {shlex.quote(ALIASES)} 2>/dev/null\n"
+        s.proc = subprocess.Popen(["bash", "-c", pre + command + "\n__c=$?; printf '\\037%s' \"$PWD\"; exit $__c"], cwd=s.cwd,
                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                                  text=True, errors="replace", start_new_session=True)
+                                  text=True, errors="replace", process_group=0)
         try:
             out = s.proc.communicate(timeout=timeout)[0]
         except subprocess.TimeoutExpired:
@@ -222,7 +270,7 @@ PLUGINS = f"{HOME}/plugins"
 
 class Mcp:
     def __init__(s, name, cfg, root=""):
-        s.name, s.root, s.tools, s.id, s.err, s.proc, s.sid = name, root, [], 0, "", None, None
+        s.name, s.root, s.tools, s.id, s.err, s.proc, s.sid, s.guide = name, root, [], 0, "", None, None, {}
         sub = lambda v: os.path.expandvars(str(v).replace("${CLAUDE_PLUGIN_ROOT}", root))
         s.cfg = {k: ([sub(x) for x in v] if isinstance(v, list) else {a: sub(b) for a, b in v.items()} if isinstance(v, dict) else sub(v))
                  for k, v in cfg.items()}
@@ -235,7 +283,7 @@ class Mcp:
                                           stderr=subprocess.DEVNULL, text=True, bufsize=1, cwd=s.root or None,
                                           env={**os.environ, **s.cfg.get("env", {})}, start_new_session=True)
                 threading.Thread(target=s.read, daemon=True).start()
-            s.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "deepseek-cli", "version": VERSION}})
+            s.guide = s.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "deepseek-cli", "version": VERSION}})
             s.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
             cursor, tools = None, []
             while True:
@@ -877,7 +925,7 @@ def group_summary(kids):
 
 class Transcript(UIControl):
     def __init__(s, ui):
-        s.ui, s.offset, s.rows, s.start, s.total = ui, 0, [], 0, 0
+        s.ui, s.offset, s.rows, s.start, s.total, s.sel, s.drag = ui, 0, [], 0, 0, None, False
 
     def is_focusable(s):
         return False
@@ -899,18 +947,60 @@ class Transcript(UIControl):
         s.start = max(0, end - height)
         s.rows = rows
         vis = rows[s.start:end]
-        return UIContent(get_line=lambda i: vis[i][0], line_count=len(vis))
+        return UIContent(get_line=lambda i: s.highlight(s.start + i, vis[i][0]), line_count=len(vis))
+
+    def span(s, i, n):
+        if not (s.sel and s.drag):
+            return None
+        (r0, c0), (r1, c1) = sorted(s.sel)
+        return None if not r0 <= i <= r1 else (c0 if i == r0 else 0, c1 if i == r1 else n)
+
+    def highlight(s, i, frags):
+        sp = s.span(i, sum(len(t) for _, t, *_ in frags))
+        if not sp:
+            return frags
+        out, x = [], 0
+        for st, t, *_ in frags:
+            for k, ch in enumerate(t):
+                out.append((st + " bg:#1e4a7a" if sp[0] <= x + k < sp[1] else st, ch))
+            x += len(t)
+        return out
+
+    def copy(s):
+        lines = []
+        for i in range(sorted(s.sel)[0][0], sorted(s.sel)[1][0] + 1):
+            t = "".join(t for _, t, *_ in s.rows[i][0]) if i < len(s.rows) else ""
+            a, b = s.span(i, len(t))
+            lines.append(t[a:b].rstrip())
+        text = "\n".join(lines).strip("\n")
+        for cmd in (["wl-copy"], ["xclip", "-selection", "clipboard"], ["pbcopy"]):
+            try:
+                subprocess.run(cmd, input=text, text=True, timeout=3, check=True, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return s.ui.toast(f"copied {len(text)} chars to clipboard")
+            except (OSError, subprocess.SubprocessError):
+                pass
+        s.ui.toast("no clipboard tool (install wl-clipboard or xclip)")
 
     def mouse_handler(s, e):
         if e.event_type == MouseEventType.SCROLL_UP:
             s.offset += 3
         elif e.event_type == MouseEventType.SCROLL_DOWN:
             s.offset = max(0, s.offset - 3)
+        elif e.event_type == MouseEventType.MOUSE_DOWN and e.button == MouseButton.LEFT:
+            s.sel, s.drag = [(s.start + e.position.y, e.position.x)] * 2, False
+        elif e.event_type == MouseEventType.MOUSE_MOVE and s.sel and e.button == MouseButton.LEFT:
+            s.sel[1], s.drag = (s.start + e.position.y, e.position.x), s.drag or (s.start + e.position.y, e.position.x) != s.sel[0]
         elif e.event_type == MouseEventType.MOUSE_UP:
-            i = s.start + e.position.y
-            b = s.rows[i][1] if i < len(s.rows) else None
-            if b and b["k"] in ("tool", "think", "group"):
-                b["open"] = not b.get("open")
+            if s.drag:
+                s.sel[1] = (s.start + e.position.y, e.position.x)
+                s.copy()
+                s.sel, s.drag = None, False
+            else:
+                s.sel = None
+                i = s.start + e.position.y
+                b = s.rows[i][1] if i < len(s.rows) else None
+                if b and b["k"] in ("tool", "think", "group"):
+                    b["open"] = not b.get("open")
         else:
             return NotImplemented
         get_app().invalidate()
@@ -942,6 +1032,7 @@ class UI:
         s.mode, s.busy, s.cancel, s.ask, s.unseen, s.show_pet, s.send_reasoning = 0, False, False, None, False, True, False
         s.ctx = s.out_total = s.tok = s.ntools = s.menu_i = s.turns = s.tot_tokens = s.prompt_total = s.cache_total = 0
         s.cost = s.live = s.turn_cost0 = s.last_cost = s.agent = 0.0
+        s.sid = time.strftime("%Y%m%d-%H%M%S")
         s.prices, s.picker, s.no_effort, s.agents, s.pet_day = {}, None, False, 0, None
         s.descs = {"deepseek-flash": "V4.1-Flash-1017 · fast, vision, 1M context", "deepseek-v4-pro": "V4-Pro-0813 · strongest, for hard tasks"}
         s.t0, s.phase, s.images, s.img_n, s.req0 = 0.0, "", {}, 0, 0
@@ -1082,7 +1173,8 @@ class UI:
         t = int(time.time() * 6)
         g = "·✢✳✶✻✽✻✶✳✢"[t % 10]
         q = f" · {len(s.queue)} queued" if s.queue else ""
-        return [(f"fg:{BLUE}", f"{g} Thinking… "),
+        verb = {"compacting": "Compacting", "responding": "Writing"}.get(s.phase) or getattr(s, "verb", "") if s.phase != "thinking" else "Planning" if s.mode == 1 else "Thinking"
+        return [(f"fg:{BLUE}", f"{g} {verb or 'Thinking'}… "),
                 (DIM, f"({int(time.time() - s.t0)}s · ↓ {int(s.tok)} tokens · {s.phase}{q}) "), (HINT, "esc to interrupt")]
 
     def menu(s):
@@ -1130,7 +1222,12 @@ class UI:
             out += ([("", "\n")] if i else []) + r
         return out
 
+    def toast(s, text):
+        s.toast_msg = (text, time.time() + 2.5)
+
     def footer(s):
+        if getattr(s, "toast_msg", None) and time.time() < s.toast_msg[1]:
+            return [(f"fg:{LBLUE} bold", f"  {s.toast_msg[0]}")]
         icon, txt, sty = MODES[s.mode]
         return [(sty, f"  {icon}"), (sty + " bold", txt), (DIM, " (shift+tab to cycle)"),
                 (f"fg:{LBLUE}", f" · ← {s.agents} agent{'s' * (s.agents != 1)}" if s.agents else "")]
@@ -1386,6 +1483,19 @@ class UI:
             s.conf["model"] = arg
             save_conf(s.conf)
             s.note(f"Set model to {pretty(arg)} ({arg})")
+        elif cmd in ("/new", "/resume"):
+            if s.busy:
+                return s.note("Busy; try again when the turn ends")
+            s.save_session()
+            if cmd == "/new":
+                return s.load_session({})
+            got = sorted(glob.glob(f"{SESSIONS}/*.json"), key=os.path.getmtime, reverse=True)
+            got = [json.load(open(f)) for f in got if os.path.basename(f) != f"{s.sid}.json"][:9]
+            if not got:
+                return s.note("No previous chats")
+            ago = lambda t: f"{int((time.time() - t) // 86400)}d" if time.time() - t > 86400 else f"{int((time.time() - t) // 3600)}h" if time.time() - t > 3600 else f"{int((time.time() - t) // 60)}m"
+            opts = [f"{g['title'][:50]} · ${g['cost']:.4f} · {g['tot_tokens'] / 1000:.1f}k tok · {ago(g['t'])} ago" for g in got] + ["Cancel"]
+            threading.Thread(target=lambda: (lambda i: i < len(got) and s.load_session(got[i]))(s.request("Resume which chat?", opts)), daemon=True).start()
         elif cmd == "/clear":
             s.blocks, s.msgs, s.ctx, s.images, s.img_n = [{"k": "header"}], [], 0, {}, 0
             s.set_pet("hi")
@@ -1543,6 +1653,28 @@ class UI:
             rows.append(f"{plug}  {k.count('skill')} skills · {k.count('command')} commands")
         s.note("\n".join(rows) or "No plugins · /plugin install <git-url|path> or /plugin import")
 
+    def save_session(s):
+        if not s.msgs:
+            return
+        title = next((b["text"] for b in s.blocks if b["k"] == "user"), "chat")
+        os.makedirs(SESSIONS, exist_ok=True)
+        with open(os.open(f"{SESSIONS}/{s.sid}.json", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+            json.dump({"id": s.sid, "title": title, "t": time.time(), "cwd": s.tools.cwd, "blocks": s.blocks, "msgs": s.msgs,
+                       **{k: getattr(s, k) for k in SAVED}}, f, default=str)
+
+    def load_session(s, g):
+        s.sid = g.get("id") or time.strftime("%Y%m%d-%H%M%S")
+        s.blocks, s.msgs = g.get("blocks") or [{"k": "header"}], g.get("msgs", [])
+        for k in SAVED:
+            setattr(s, k, g.get(k, 0))
+        s.images, s.banked = {}, (s.cost, s.tot_tokens)
+        if g.get("cwd") and os.path.isdir(g["cwd"]):
+            s.tools.cwd = g["cwd"]
+        s.set_pet("hi")
+        if g:
+            s.note(f"Resumed · ${s.cost:.4f} · {s.tot_tokens / 1000:.1f}k tokens · {s.turns} turn{'s' * (s.turns != 1)}")
+        s.app.invalidate()
+
     def bank(s):
         dc, dt = s.cost - s.banked[0], s.tot_tokens - s.banked[1]
         s.banked = (s.cost, s.tot_tokens)
@@ -1629,9 +1761,14 @@ class UI:
         return (f"You are DeepSeek, an agentic coding assistant running in a terminal on the user's machine. "
                 f"Tools: Bash (persistent working directory), Read, Write, Edit, WebSearch, WebFetch, plus MCP tools and skills. Use WebSearch for anything recent or unknown. Inspect before changing, verify by running code, "
                 f"prefer Edit over rewriting files, and be concise. "
+                f"Code style: the smallest code with the same functionality is best; never write code comments, no matter what. "
+                f"You run directly on the user's real PC, not a sandbox: you may install packages, edit dotfiles, and add shell aliases "
+                f"(put them in ~/.bashrc or ~/.zshrc; the user's aliases are loaded into Bash). "
+                + ("The user granted sudo for this session: use `sudo -n <cmd>` (never interactive sudo). " if SUDO else
+                   "The user did NOT grant sudo: never run sudo; if root is needed, give the user the exact command to run. ") +
                 f"Git: commit only when asked; never push, force-push, reset --hard, rebase, amend, delete branches or skip hooks unless the user "
                 f"explicitly asks; never commit secrets; if on the default branch and asked to commit work, that is fine, but ask before pushing.\nWorking directory: {s.tools.cwd}\nOS: {platform.platform()}\n"
-                f"Date: {datetime.date.today()}" + ("\n\nPLAN MODE IS ON. Think thoroughly and do not modify anything: no Write or Edit, "
+                f"Date: {datetime.date.today()}" + "".join(f"\n\nMCP {n}: {m.guide.get('instructions')}" for n, m in s.servers.items() if m.tools and m.guide.get("instructions")) + ("\n\nPLAN MODE IS ON. Think thoroughly and do not modify anything: no Write or Edit, "
                 "and Bash only for read-only inspection. Investigate the problem completely (code, docs, web), work out the root cause or "
                 "the full design, then call ExitPlanMode with a detailed step-by-step plan." if s.mode == 1 else ""))
 
@@ -1639,17 +1776,20 @@ class UI:
         Placeholder.tip = random.choice([x for x in TIPS if x != Placeholder.tip])
         if isinstance(text, tuple):
             text, prompt = text
-        s.add({"k": "user", "text": text})
-        imgs = [s.images[n] for n in re.findall(r"\[Image #(\d+)\]", text) if n in s.images]
-        text = prompt or text
-        s.msgs.append({"role": "user", "content": [{"type": "text", "text": text}] +
-                       [{"type": "image_url", "image_url": {"url": u}} for u in imgs] if imgs else text})
+        s.user_msg(text, prompt)
         s.busy, s.cancel, s.t0, s.tok, s.ntools, s.phase, s.req0 = True, False, time.time(), 0, 0, "thinking", 0
         s.turns, s.turn_cost0 = s.turns + 1, s.cost
         s.turn_start = len(s.blocks)
         s.view.offset = 0
         s.set_pet("thinking")
         threading.Thread(target=s.run, daemon=True).start()
+
+    def user_msg(s, text, prompt=None, pre=""):
+        s.add({"k": "user", "text": text})
+        imgs = [s.images[n] for n in re.findall(r"\[Image #(\d+)\]", text) if n in s.images]
+        text = pre + (prompt or text)
+        s.msgs.append({"role": "user", "content": [{"type": "text", "text": text}] +
+                       [{"type": "image_url", "image_url": {"url": u}} for u in imgs] if imgs else text})
 
     def interrupt(s):
         s.cancel = True
@@ -1685,6 +1825,9 @@ class UI:
                     t.join()
                 for tc in msg["tool_calls"]:
                     s.msgs.append({"role": "tool", "tool_call_id": tc["id"], "content": res[tc["id"]]})
+                while s.queue and not s.cancel and isinstance(s.queue[0], str):
+                    s.user_msg(s.queue.pop(0), pre="[Sent by the user while you were working. Take it into account from here on: "
+                               "adjust the current task if it changes it, otherwise finish what you are doing and then handle it.]\n")
                 if s.cancel:
                     break
         except Exception as e:
@@ -1785,7 +1928,7 @@ class UI:
                     c["name"] = n if (not c["name"] or c["name"] in VERB) and n else c["name"] + n
                     c["args"] += f.get("arguments") or ""
                     s.tok += len(f.get("arguments") or "") / 4
-                    s.phase = f"running {c['name']}"
+                    s.phase, s.verb = f"running {c['name']}", "Coding" if c["name"] in ("Write", "Edit") else action(c["name"], c["args"])
             if s.req0 != s.tok:
                 s.live = s.price(est, s.tok - s.req0)
             s.app.invalidate()
@@ -1841,7 +1984,7 @@ class UI:
             s.app.invalidate()
         else:
             s.add(b)
-            s.phase = f"running {name}"
+            s.phase, s.verb = f"running {name}", action(name, args.get("command", ""))
             s.set_pet("working", tool_label(b) or name, name)
         if s.cancel:
             b.update(status="err", out="Interrupted")
@@ -1900,6 +2043,7 @@ class UI:
             s.ask["ev"].set()
 
     def finish(s, failed):
+        threading.Timer(0.5, s.save_session).start()
         kids, out, i = [], s.blocks[:s.turn_start], s.turn_start
         for b in s.blocks[s.turn_start:] + [None]:
             if b and b["k"] in ("tool", "think"):
@@ -1942,6 +2086,9 @@ def selftest():
     assert mood(D(2026, 12, 31))[0] == "party" and mood(D(2027, 1, 4))[0] == "party" and mood(D(2027, 1, 5))[0] == "beanie"
     assert mood(D(2026, 12, 25))[2][0] == "Merry Christmas!" and mood(D(2027, 2, 6))[0] == "cny"
     assert mood(D(2027, 2, 20))[3] == "lantern" and mood(D(2027, 6, 9))[3] == "dragonboat" and mood(D(2027, 3, 10))[3] == "spring"
+    assert [action("Bash", c) for c in ("pytest -q", "pip install x", "git commit -m a", "make", "ls -la", "python3 a.py")] == \
+        ["Testing", "Installing", "Committing", "Building", "Exploring", "Running"]
+    assert action("Edit") == "Coding" and action("mcp__rea__rea") == "Reversing"
     assert ZODIAC[2026 % 12] == "Horse" and mood(D(2027, 10, 31))[0] == "witch" and "sun" in mood(D(2027, 7, 1))[1]
     assert pretty("deepseek/deepseek-v4.1-flash-1017-uncensored") == "DeepSeek V4.1 Flash Uncensored"
     assert pretty("deepseek-ai/DeepSeek-R1-0528") == "DeepSeek R1"
@@ -1964,9 +2111,12 @@ if __name__ == "__main__":
     elif sys.argv[1:2] == ["--mascot"]:
         mascots(sys.argv[2:])
     else:
+        load_conf()
+        ask_sudo()
         ui = UI()
         try:
             ui.app.run()
         finally:
+            ui.save_session()
             for m in ui.servers.values():
                 m.stop()
