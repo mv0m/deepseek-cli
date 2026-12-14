@@ -19,6 +19,7 @@ from prompt_toolkit.utils import get_cwidth
 VERSION = "0.1.0"
 HOME = os.path.expanduser("~/.config/deepseek")
 CONF = f"{HOME}/config.json"
+INSTRUCTIONS = os.path.expanduser("~/.md's/DeepSeek.md")
 BLUE, LBLUE, GREEN, RED, AMBER, PURPLE = "#4d6bfe", "#a9b8ff", "#4caf50", "#ff6b80", "#f0a030", "#af87ff"
 DIM, HINT = "fg:#8a8a8a", "fg:#666666 italic"
 MODES = [("⏵⏵ ", "bypass permissions on", f"fg:{RED}"), ("⏸ ", "plan mode on", f"fg:{LBLUE}")]
@@ -30,7 +31,7 @@ CMDS = [("/model", "Switch DeepSeek model"), ("/mcp", "MCP servers · add <name>
         ("/commit", "Commit current changes with a message written from the diff · /commit <hint>"), ("/cost", "Show token usage"), ("/usage", "Lifetime tokens, cost and how much ran in peak hours"),
         ("/pet", "Toggle the whale · /pet <holiday|season> to preview, /pet today"), ("/cua", "Computer use (desktop control) · /cua on|off"),
         ("/help", "Show commands and shortcuts"), ("/exit", "Quit")]
-VERB = {"ExitPlanMode": ("presented", "plan"), "Agent": ("launched", "agent"), "WebSearch": ("ran", "web search"), "WebFetch": ("fetched", "page"), "Bash": ("ran", "shell command"), "Read": ("read", "file"), "Write": ("wrote", "file"), "Edit": ("edited", "file"), "Computer": ("used", "computer")}
+VERB = {"ExitPlanMode": ("presented", "plan"), "Agent": ("launched", "agent"), "WebSearch": ("ran", "web search"), "WebFetch": ("fetched", "page"), "Bash": ("ran", "shell command"), "BashOutput": ("checked", "background job"), "KillShell": ("stopped", "background job"), "Read": ("read", "file"), "Write": ("wrote", "file"), "Edit": ("edited", "file"), "Computer": ("used", "computer")}
 CUA_ACTIONS = {
     "get_desktop_state": "full-display screenshot; desktop coordinates are in these pixels",
     "get_screen_size": "display size in points + scale (prefer get_desktop_state screenshot pixels for coordinates)",
@@ -146,6 +147,15 @@ def export_key(key):
     os.environ["DEEPSEEK_API_KEY"] = key
 
 
+def read_instructions():
+    try:
+        t = open(INSTRUCTIONS, encoding="utf-8").read().strip()
+    except OSError:
+        return ""
+    t = re.sub(r"\A---\n.*?\n---\n", "", t, flags=re.S).strip()
+    return t
+
+
 def load_conf():
     c = json.load(open(CONF)) if os.path.exists(CONF) else {}
     env = os.path.join(HOME, "key.env")
@@ -214,8 +224,12 @@ def spec(name, desc, req, **props):
 
 
 SPECS = [
-    spec("Bash", "Run a bash command. The working directory persists between calls.", ["command"],
-         command=("string", "the command"), timeout=("integer", "seconds, default 120")),
+    spec("Bash", "Run a bash command. The working directory persists between calls. Set run_in_background for servers, watchers, "
+         "long builds or anything that does not exit; you can start many at once and are told when each exits.", ["command"],
+         command=("string", "the command"), timeout=("integer", "seconds, default 120"),
+         run_in_background=("boolean", "start it as a background job and return at once")),
+    spec("BashOutput", "Show a background job's status and output so far.", ["id"], id=("string", "job id")),
+    spec("KillShell", "Stop a background job.", ["id"], id=("string", "job id")),
     spec("WebSearch", "Search the web. Use for anything recent or unknown.", ["query"],
          query=("string", "search query"), max_results=("integer", "default 8")),
     spec("WebFetch", "Fetch a URL and return its readable text.", ["url"],
@@ -232,33 +246,78 @@ SPECS = [
 
 class Tools:
     def __init__(s):
-        s.cwd, s.proc, s.ds = os.getcwd(), None, ""
+        s.cwd, s.proc, s.procs, s.ds, s.jobs, s.detach, s.on_done = os.getcwd(), None, set(), "", {}, False, None
 
     def path(s, p):
         return os.path.normpath(os.path.join(s.cwd, os.path.expanduser(p)))
 
     def kill(s):
-        if s.proc and s.proc.poll() is None:
-            os.killpg(s.proc.pid, signal.SIGKILL)
+        for p in list(s.procs):
+            with contextlib.suppress(OSError):
+                os.killpg(p.pid, signal.SIGKILL)
 
-    def Bash(s, command, timeout=120):
+    def bg(s, p, command, log):
+        n = str(len(s.jobs) + 1)
+        s.jobs[n] = (p, command, log)
+        threading.Thread(target=lambda: (p.wait(), s.on_done and s.on_done(n)), daemon=True).start()
+        return f"Running in background as job {n} (pid {p.pid}), output in {log}. Check it with BashOutput id {n}, stop it with KillShell id {n}. You are told automatically when it exits: do not poll it or sleep waiting for it; do other work or end your turn now."
+
+    def job(s, id):
+        if str(id) not in s.jobs:
+            raise ValueError(f"no background job {id}; jobs: {', '.join(s.jobs) or 'none'}")
+        return s.jobs[str(id)]
+
+    @staticmethod
+    def log(path):
+        out = open(path, errors="replace").read()
+        out = out.rpartition("\x1f")[0] if "\x1f" in out else out
+        return out if len(out) < 30000 else "…" + out[-30000:]
+
+    def BashOutput(s, id):
+        p, command, log = s.job(id)
+        st = "running" if p.poll() is None else f"exited {p.returncode}"
+        return f"job {id} [{st}] {command}\n{s.log(log).rstrip() or '(no output yet)'}"
+
+    def KillShell(s, id):
+        p = s.job(id)[0]
+        if p.poll() is None:
+            os.killpg(p.pid, signal.SIGKILL)
+        return f"job {id} killed"
+
+    def Bash(s, command, timeout=120, run_in_background=False):
         if not os.path.exists(ALIASES) or re.search(r"\balias\b|bashrc|zshrc", command):
             subprocess.run(["bash", "-ic", f"alias > {shlex.quote(ALIASES)}"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
         pre = f"shopt -s expand_aliases; . {shlex.quote(ALIASES)} 2>/dev/null\n"
-        s.proc = subprocess.Popen(["bash", "-c", pre + command + "\n__c=$?; printf '\\037%s' \"$PWD\"; exit $__c"], cwd=s.cwd,
-                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                                  text=True, errors="replace", process_group=0)
+        os.makedirs(f"{HOME}/jobs", exist_ok=True)
+        log = f"{HOME}/jobs/{os.getpid()}-{time.time_ns()}.log"
+        with open(log, "w") as f:
+            p = subprocess.Popen(["bash", "-c", pre + command + "\n__c=$?; printf '\\037%s' \"$PWD\"; exit $__c"], cwd=s.cwd,
+                                 stdout=f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, process_group=0)
+        if run_in_background:
+            return s.bg(p, command, log)
+        s.proc, s.detach, end, late = p, False, time.time() + timeout, ""
+        s.procs.add(p)
         try:
-            out = s.proc.communicate(timeout=timeout)[0]
-        except subprocess.TimeoutExpired:
-            s.kill()
-            out = s.proc.communicate()[0] + f"\n[timed out after {timeout}s]"
+            while p.poll() is None:
+                if s.detach and s.proc is p:
+                    return s.bg(p, command, log) + " (the user moved it to the background with ctrl+b)"
+                if time.time() > end:
+                    os.killpg(p.pid, signal.SIGKILL)
+                    p.wait()
+                    late = f"\n[timed out after {timeout}s]"
+                time.sleep(0.03)
+        finally:
+            s.procs.discard(p)
+            if s.proc is p:
+                s.proc = None
+        out = open(log, errors="replace").read() + late
+        os.remove(log)
         out, sep, cwd = out.rpartition("\x1f")
         if sep and os.path.isdir(cwd):
             s.cwd = cwd
         else:
             out += sep + cwd
-        code = s.proc.returncode
+        code = p.returncode
         out = out.rstrip() or "(no output)"
         if code:
             raise RuntimeError(f"{out}\n[exit {code}]")
@@ -1093,12 +1152,22 @@ class Placeholder(Processor):
 
 
 # ---------------------------------------------------------------- app
+TURN = threading.local()
+
+
 class UI:
+    cancel = property(lambda s: s.cur()["cancel"], lambda s, v: s.cur().update(cancel=v))
+
+    def cur(s):
+        return getattr(TURN, "t", None) or s.turn
+
     def __init__(s):
         s.conf, s.tools = load_conf(), Tools()
         s.tools.ds = s.conf["key"] if "api.deepseek.com" in s.conf["base"] else ""
+        s.tools.on_done = s.job_done
         s.launch_cwd = s.tools.cwd
         s.blocks, s.msgs, s.models, s.queue = [{"k": "header"}], [], [], []
+        s.turn = {"cancel": False, "done": True}
         s.mode, s.busy, s.cancel, s.ask, s.unseen, s.show_pet, s.send_reasoning = 0, False, False, None, False, True, False
         s.ctx = s.out_total = s.tok = s.ntools = s.menu_i = s.turns = s.tot_tokens = s.prompt_total = s.cache_total = 0
         s.cost = s.live = s.turn_cost0 = s.last_cost = s.agent = 0.0
@@ -1296,7 +1365,7 @@ class UI:
         g = "·✢✳✶✻✽✻✶✳✢"[t % 10]
         q = f" · {len(s.queue)} queued" if s.queue else ""
         verb = {"compacting": "Compacting", "responding": "Writing"}.get(s.phase) or getattr(s, "verb", "") if s.phase != "thinking" else "Planning" if s.mode == 1 else "Thinking"
-        return [(f"fg:{BLUE}", f"{g} {verb or 'Thinking'}… "),
+        return [(f"fg:{BLUE}", f"{g} {verb or 'Thinking'}… "), (f"fg:{LBLUE}", "(ctrl+b to run in background) " if s.tools.proc else ""),
                 (DIM, f"({int(time.time() - s.t0)}s · ↓ {int(s.tok)} tokens · {s.phase}{q}) "), (HINT, "esc to interrupt")]
 
     def menu(s):
@@ -1357,7 +1426,8 @@ class UI:
             return [(f"fg:{LBLUE} bold", f"  {s.toast_msg[0]}")]
         icon, txt, sty = MODES[s.mode]
         return [(sty, f"  {icon}"), (sty + " bold", txt), (DIM, " (shift+tab to cycle)"),
-                (f"fg:{LBLUE}", f" · ← {s.agents} agent{'s' * (s.agents != 1)}" if s.agents else "")]
+                (f"fg:{LBLUE}", f" · ← {s.agents} agent{'s' * (s.agents != 1)}" if s.agents else ""),
+                (f"fg:{LBLUE}", (lambda n: f" · {n} background job{'s' * (n != 1)}" if n else "")(sum(p.poll() is None for p, _, _ in s.tools.jobs.values())))]
 
     def picker_entries(s):
         cur = s.conf["model"]
@@ -1507,6 +1577,10 @@ class UI:
         @kb.add("s-tab")
         def _(e):
             s.mode = (s.mode + 1) % 2
+
+        @kb.add("c-b", filter=Condition(lambda: s.tools.proc is not None))
+        def _(e):
+            s.tools.detach = True
 
         @kb.add("c-p")
         def _(e):
@@ -1675,7 +1749,7 @@ class UI:
                 s.note(f"Computer use is {'on' if s.conf.get('cua') else 'off'} · /cua on|off")
         elif cmd == "/help":
             s.note("\n".join(f"{c:<10} {d}" for c, d in CMDS) +
-                   "\n\nenter send · alt+enter / ctrl+j newline · shift+tab permission mode · esc interrupt"
+                   "\n\nenter send · alt+enter / ctrl+j newline · shift+tab permission mode · esc interrupt · ctrl+b background a running command"
                    "\nclick a tool call or thinking to expand · wheel / pgup / pgdn scroll · ctrl+end bottom · ctrl+p pet")
         elif cmd in ("/exit", "/quit"):
             s.app.exit()
@@ -1939,6 +2013,7 @@ class UI:
                 f"explicitly asks; never commit secrets; if on the default branch and asked to commit work, that is fine, but ask before pushing.\nWorking directory: {s.tools.cwd}\nOS: {platform.platform()}\n"
                 f"Date: {datetime.date.today()}" + (" Computer use is ON: the Computer tool can see and control the user's desktop (screenshots come back as images). "
                 "Use it when the user asks to operate GUI apps or the screen; inspect first, verify after acting." if s.conf.get("cua") else "") +
+                (lambda t: f"\n\nUser instructions ({INSTRUCTIONS}) — follow these:\n{t}" if t else "")(read_instructions()) +
                 "".join(f"\n\nMCP {n}: {m.guide.get('instructions')}" for n, m in s.servers.items() if m.tools and m.guide.get("instructions")) + ("\n\nPLAN MODE IS ON. Think thoroughly and do not modify anything: no Write or Edit, "
                 "and Bash only for read-only inspection. Investigate the problem completely (code, docs, web), work out the root cause or "
                 "the full design, then call ExitPlanMode with a detailed step-by-step plan." if s.mode == 1 else ""))
@@ -1948,12 +2023,13 @@ class UI:
         if isinstance(text, tuple):
             text, prompt = text
         s.user_msg(text, prompt)
-        s.busy, s.cancel, s.t0, s.tok, s.ntools, s.phase, s.req0 = True, False, time.time(), 0, 0, "thinking", 0
+        s.turn = {"cancel": False, "done": False}
+        s.busy, s.t0, s.tok, s.ntools, s.phase, s.req0 = True, time.time(), 0, 0, "thinking", 0
         s.turns, s.turn_cost0 = s.turns + 1, s.cost
         s.turn_start = len(s.blocks)
         s.view.offset = 0
         s.set_pet("thinking")
-        threading.Thread(target=s.run, daemon=True).start()
+        threading.Thread(target=s.run, args=(s.turn,), daemon=True).start()
 
     def user_msg(s, text, prompt=None, pre=""):
         s.add({"k": "user", "text": text})
@@ -1962,11 +2038,25 @@ class UI:
         s.msgs.append({"role": "user", "content": [{"type": "text", "text": text}] +
                        [{"type": "image_url", "image_url": {"url": u}} for u in imgs] if imgs else text})
 
+    def job_done(s, n):
+        p, command, log = s.tools.jobs[n]
+        if not s.app.is_running:
+            return
+        msg = (f"⏺ background job {n} exited {p.returncode}: {command[:80]}",
+               f"[Background job {n} exited with code {p.returncode}: {command}]\n{s.tools.log(log)[-4000:].rstrip() or '(no output)'}")
+        with s.lock_mu:
+            s.queue.append(msg) if s.busy else s.start(msg)
+        s.app.invalidate()
+
     def interrupt(s):
         s.cancel = True
         s.tools.kill()
+        s.input.text = "\n".join([s.input.text] * bool(s.input.text) + [q for q in s.queue if isinstance(q, str)])
+        s.queue.clear()
+        s.finish(False)
 
-    def run(s):
+    def run(s, turn):
+        TURN.t = turn
         failed = False
         try:
             for _ in range(200):
@@ -1974,6 +2064,8 @@ class UI:
                     s.compact_now()
                     s.set_pet("thinking")
                 content, reasoning, calls = s.stream()
+                if s.cancel:
+                    break
                 msg = {"role": "assistant", "content": content}
                 if s.send_reasoning and reasoning:
                     msg["reasoning_content"] = reasoning
@@ -1985,6 +2077,8 @@ class UI:
                 if s.cancel or not msg.get("tool_calls"):
                     break
                 res = s.execute_calls(msg["tool_calls"])
+                if s.cancel:
+                    break
                 for tc in msg["tool_calls"]:
                     s.msgs.append({"role": "tool", "tool_call_id": tc["id"], "content": tool_content(res.get(tc["id"], "error: tool produced no result"))})
                 while s.queue and not s.cancel and isinstance(s.queue[0], str):
@@ -1993,6 +2087,8 @@ class UI:
                 if s.cancel:
                     break
         except Exception as e:
+            if s.cancel:
+                return
             failed = True
             s.note(f"API Error: {e}", f"fg:{RED}")
             s.set_pet("oops", str(e)[:40])
@@ -2134,7 +2230,10 @@ class UI:
     def execute_calls(s, tcs):
         res = {}
 
+        turn = s.cur()
+
         def work(tc):
+            TURN.t = turn
             res[tc["id"]] = s.execute(tc["function"])
 
         seq = [tc for tc in tcs if tc["function"]["name"] == "Bash"]
@@ -2145,8 +2244,8 @@ class UI:
             t.start()
         for tc in seq:
             res[tc["id"]] = s.execute(tc["function"])
-        for t in ts:
-            t.join()
+        while any(t.is_alive() for t in ts) and not s.cancel:
+            time.sleep(0.05)
         for tc in last:
             res[tc["id"]] = s.execute(tc["function"])
         return res
@@ -2160,6 +2259,8 @@ class UI:
         else:
             bad = None
         b = {"k": "tool", "name": name, "args": args, "out": "", "status": "run"}
+        if s.cancel:
+            return "interrupted by user"
         with s.lock_mu:
             s.ntools += 1
             s.today += 1
@@ -2256,6 +2357,9 @@ class UI:
             s.ask["ev"].set()
 
     def finish(s, failed):
+        if s.cur()["done"]:
+            return
+        s.cur()["done"] = True
         threading.Timer(0.5, s.save_session).start()
         kids, out, i = [], s.blocks[:s.turn_start], s.turn_start
         for b in s.blocks[s.turn_start:] + [None]:
@@ -2312,6 +2416,7 @@ def selftest():
     bar = threading.Barrier(2, timeout=2)
 
     class X:
+        cancel, cur = False, lambda self: {}
         execute = lambda self, fn: (bar.wait(), fn["name"])[1]
     tcs = [{"id": "a", "function": {"name": "Read", "arguments": "{}"}},
            {"id": "b", "function": {"name": "WebFetch", "arguments": "{}"}}]
@@ -2319,6 +2424,8 @@ def selftest():
     seen = []
 
     class Y:
+        cancel, cur = False, lambda self: {}
+
         def execute(self, fn):
             if fn["name"] == "Bash":
                 seen.append(fn["arguments"])
@@ -2337,6 +2444,28 @@ def selftest():
     assert [len("".join(t for _, t in l)) for l in wrap([("", "aaaa bbbb cccc")], 10, 2)] == [10, 6]
     assert group_summary([{"k": "tool", "name": "Bash"}] * 2 + [{"k": "tool", "name": "Read"}]) == "Ran 2 shell commands, read 1 file"
     t = Tools()
+    done = threading.Event()
+    t.on_done = lambda n: done.set()
+    assert "job 1" in t.Bash("sleep 0.3; echo bg1", run_in_background=True) and "job 2" in t.Bash("sleep 30", run_in_background=True)
+    assert "[running]" in t.BashOutput("1") and done.wait(3) and t.BashOutput("1").endswith("bg1") and "exited 0" in t.BashOutput("1")
+    t.KillShell("2")
+    assert t.jobs["2"][0].wait(2) == -9
+    threading.Timer(0.3, lambda: setattr(t, "detach", True)).start()
+    assert "job 3" in t.Bash("sleep 1; echo late") and t.proc is None and t.jobs["3"][0].wait(3) == 0 and t.BashOutput("3").endswith("late")
+    t0, errs = time.time(), []
+
+    def safe():
+        try:
+            t.Bash("sleep 20")
+        except RuntimeError as e:
+            errs.append(e)
+    threading.Timer(0.3, t.kill).start()
+    threading.Timer(0.3, t.kill).start()
+    with contextlib.suppress(RuntimeError):
+        threading.Thread(target=safe).start()
+        t.Bash("sleep 20")
+    time.sleep(0.2)
+    assert time.time() - t0 < 3 and not t.procs and len(errs) == 1
     assert t.Bash("cd /tmp && echo hi") == "hi" and t.cwd == "/tmp"
     try:
         t.Bash("false")
@@ -2361,5 +2490,8 @@ if __name__ == "__main__":
             ui.save_session()
             for m in ui.servers.values():
                 m.stop()
+            for p, _, _ in ui.tools.jobs.values():
+                with contextlib.suppress(OSError):
+                    os.killpg(p.pid, signal.SIGKILL)
             if ui.cua_mcp:
                 ui.cua_mcp.stop()
