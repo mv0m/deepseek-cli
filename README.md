@@ -9,3 +9,6 @@ How to install
 -- Pick a model via /model and enjoy!
 
 <img width="1110" height="788" alt="image" src="https://github.com/user-attachments/assets/2e0aef1f-6d23-4126-8d21-caf50d264f7d" />
+
+
+USES DEEPSEEK'S BETA HARNESS COMPACTION TOOL, CREDIT FOR THEM!
