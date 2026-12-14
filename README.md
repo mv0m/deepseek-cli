@@ -12,3 +12,7 @@ How to install
 
 
 USES DEEPSEEK'S BETA HARNESS COMPACTION TOOL, CREDIT FOR THEM!
+
+
+
+Requirements: Python 3.11+, DeepSeek API key, Linux or MacOS, bash, git, and any truecolor terminal w mouse support
