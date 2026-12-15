@@ -12,6 +12,7 @@ from prompt_toolkit.layout import ConditionalContainer, HSplit, Layout, VSplit, 
 from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl, UIContent, UIControl
 from prompt_toolkit.layout.dimension import D
 from prompt_toolkit.layout.processors import Processor, Transformation
+from prompt_toolkit.output import ColorDepth
 from prompt_toolkit.mouse_events import MouseButton, MouseEventType
 from prompt_toolkit.styles import Style
 from prompt_toolkit.utils import get_cwidth
@@ -185,6 +186,33 @@ def mtok(m):
 
 
 IMG_SIG = [(b"\x89PNG", "image/png"), (b"\xff\xd8\xff", "image/jpeg"), (b"GIF8", "image/gif"), (b"RIFF", "image/webp"), (b"BM", "image/bmp")]
+
+
+def agent_cap(msgs):
+    u = next((m["content"] for m in reversed(msgs) if m.get("role") == "user"), "")
+    u = u if isinstance(u, str) else " ".join(c.get("text", "") for c in u)
+    asked = [int(n) for n in re.findall(r"\b(\d+)\s*(?:sub-?\s*)?agents?\b", u.lower())]
+    return min(10, max([5] + asked))
+
+
+EVENTS = {"scientists": ("Field study", ["scientists are studying the whale", "notes: 'it thinks in tokens'", "sample size: 1 whale"]),
+          "seagull": ("A visitor", ["a seagull is using the whale as a chair", "it pays no rent", "the whale allows it"]),
+          "bottle": ("Message in a bottle", ["'pls lower the prices' — a user", "'off-peak is half price. be patient.' — the whale",
+                                             "'who keeps asking it to refactor everything'", "'it remembers 1M tokens. it remembers you.'"]),
+          "song": ("Whale song", ["~ la la 1,048,576 tokens ~", "~ cache hit, cache hit ~", "~ off-peak, off-peak ~"]),
+          "duck": ("A rubber duck", ["it is here to debug the whale", "the whale explains its code to it", "the duck understood"]),
+          "fisher": ("Fishing boat overhead", ["the whale is not on the menu", "stay very still", "it is gone. phew."]),
+          "dive": ("Deep dive", ["going down to read the docs", "pressure: 1M tokens", "back up with answers"]),
+          "census": ("Leviathan census", ["1... 2... 3...", "wait, where did the other 97 go?", "sonar says they're fine"]),
+          "vacuum": ("Compaction vacuum", ["216k → 68k", "slurp", "the water is clearer now"]),
+          "tide": ("Peak tide warning", ["▲ 2× tide", "the whale holds its breath", "▲ 2× tide"]),
+          "weekend": ("Weekend holiday", ["NO PEAK FISHING", "63 hours of off-peak", "the whale is on vacation"]),
+          "squid": ("The rival squid", ["8 arms, 8x the code", "and 8x the bugs", "the whale is unbothered"])}
+
+
+def glide(f, far, near):
+    k = max(0, 12 - f) / 12 if f < 36 else (f - 36) / 12
+    return round(near + (far - near) * k)
 
 
 def heal(msgs):
@@ -720,9 +748,10 @@ def ansi(frags):
 def mascots(args=()):
     keys = [a[2:] for a in args if a[2:] in MASCOTS]
     baby = [int(a[7:]) for a in args if re.fullmatch(r"--baby-\d+", a)]
-    bad = [a for a in args if a not in ("--anim",) and a[2:] not in MASCOTS and not re.fullmatch(r"--baby-\d+", a)]
+    ev = next((a[8:] for a in args if a.startswith("--scene-") and a[8:] in EVENTS), None)
+    bad = [a for a in args if a not in ("--anim",) and a[2:] not in MASCOTS and not re.fullmatch(r"--baby-\d+", a) and a[8:] not in EVENTS]
     if bad:
-        sys.exit(f"unknown: {' '.join(bad)}\nlooks: " + " ".join(f"--{k}" for k in MASCOTS) + "\nadd --anim to animate, --baby-N for N sub-agent babies (always animated)")
+        sys.exit(f"unknown: {' '.join(bad)}\nlooks: " + " ".join(f"--{k}" for k in MASCOTS) + "\nadd --anim to animate, --baby-N for N sub-agent babies, --scene-X to play a scene (" + ", ".join(EVENTS) + ")")
     keys = keys or list(MASCOTS)
     today = datetime.date.today()
     nxt = {}
@@ -734,8 +763,10 @@ def mascots(args=()):
         for key in keys:
             name, when = MASCOTS[key]
             day = nxt.get(key, datetime.date(*PET_DEMO.get(key, (2027, 9, 10))))
-            L, hat, *_ = scene({"kind": "idle", "since": 1e18, "line": "", "detail": ""}, 1e18, t, 0, False, day, 23 if key == "night" else 12)
-            L["babies"] = min(baby[0], 4) if baby else 0
+            L, hat, *_ = scene({"kind": "idle", "since": 1e18, "line": "", "detail": "", "event": ev}, 1e18, t, 0, False, day, 23 if key == "night" else 12)
+            L["babies"] = min(baby[0], 10) if baby else 0
+            if L["babies"] > 4:
+                L["dive"] = min(1.0, t / 5)
             d = today if key == "night" else nxt.get(key)
             date = "every night" if key == "night" else "now" if d == today else d.strftime("%a %b %d %Y") if d else "after 2030 (extend lunar tables)"
             cells.append([ansi(r) for r in draw_pet(L, hat, t)] +
@@ -745,7 +776,7 @@ def mascots(args=()):
         return "\n".join("".join(c + " " * (40 - vis(c)) for c in line).rstrip()
                          for i in range(0, len(cells), per) for line in zip(*cells[i:i + per]))
 
-    if "--anim" not in args and not baby:
+    if "--anim" not in args and not baby and not ev:
         return print(frame(17))
     sys.stdout.write("\x1b[?1049h\x1b[?25l")
     try:
@@ -832,11 +863,51 @@ def scene(p, now, t, tools_today, peak=False, day=None, hour=None):
         main, sub, color, mdim = text[0], text[1], text[2], False
     elif text and k == "hi":
         sub = text[0]
+    ev, f = p.get("event"), t % 48
+    slot = int(now // 75)
+    if not ev and k == "idle" and rand(slot * 3.1) < 0.45:
+        start = slot * 75 + 10 + rand(slot + 0.5) * 40
+        if start <= now < start + 12:
+            ok = [e for e in EVENTS if (e != "tide" or peak) and (e != "weekend" or (day or datetime.date.today()).weekday() >= 5)]
+            ev, f = ok[int(rand(slot * 1.7) * len(ok))], int((now - start) * 4)
+    if ev:
+        L["event"] = (ev, f)
+        m, subs = EVENTS[ev]
+        main, sub, color, mdim = m, subs[int(rand(slot) * len(subs)) if ev == "bottle" else f // 16 % len(subs)], LBLUE, False
+        if ev in ("song", "tide"):
+            L["eyes"] = "closed"
+        elif ev == "duck":
+            L["edx"] = -1 if f > 24 else 1
+        elif ev == "dive":
+            L["dive"] = min(1.0, f / 8, (48 - f) / 8)
+            L["dy"] += max(0, min(18, f - 10)) if f < 30 else max(0, 18 - (f - 30))
+            L["edx"] = 0
+        elif ev in ("fisher", "squid"):
+            L["eyes"], L["dy"] = "wide", L["dy"] + (ev == "fisher")
     return L, hat, main, sub, color, mdim
 
 
 def draw_pet(L, hat, t):
     c = Canvas(PW, PH)
+    dive = L.get("dive")
+    if dive is not None:
+        L["parts"], L["dy"] = [], L["dy"] + round(3 * dive)
+        surf = round(PH - dive * (PH - 2))
+        for y in range(surf, PH):
+            k = (y - surf) / PH
+            for x in range(PW):
+                c.set(x, y, "#%02x%02x%02x" % (int(14 - 8 * k), int(52 - 30 * k), int(92 - 44 * k)))
+        for x in range(PW):
+            c.set(x, surf + (x + t // 2) // 3 % 2, PAL["C"])
+        for i in range(9):
+            c.set(int(rand(i) * PW), PH - 1 - (t + int(rand(i + 9) * PH)) % max(1, PH - surf), "#9fd8ff")
+        tiny = ["......B.B", "..BBBB.B.", ".BDBBBBB.", "..bbbbb.."]
+        for i in range(L.get("babies", 0)):
+            bx = (int(rand(i + 30) * 60) - t // (1 + i % 3)) % (PW + 8) - 6
+            by = 3 + (i * 7 + 2) % (PH - 6) + (t // 3 + i) % 2
+            c.sprite(tiny, bx, by)
+            if (t + i) % 4 < 2:
+                c.sprite(["......BB", "........"], bx, by)
     P = L["parts"]
     for k, (x, y, fr) in SKY.items():
         if k in P:
@@ -965,7 +1036,18 @@ def draw_pet(L, hat, t):
             rows = fr[t % len(fr)]
             c.sprite(rows, x0 + 1 - len(rows[0]), y0 + 9 - len(rows))
             c.rect(x0 + 1, y0 + 7, 2, 1, PAL["B"])
-    for i in range(L.get("babies", 0)):
+    if ev_ := (L.get("event") or ("", 0)):
+        if ev_[0] == "dive" and 10 < ev_[1] < 30:
+            for k in range(5):
+                c.set(x0 + 9 + (k + t) % 2 * 2, y0 - 2 - 3 * k - (t % 3), PAL["I"])
+    if dive is not None:
+        blow = t % 24
+        if dive >= 1 and blow < 10:
+            for k in range(4):
+                by = y0 - 2 - blow - 3 * k
+                if surf < by:
+                    c.sprite([".I.", "I.I", ".I."] if k % 2 else ["II", "II"], x0 + 7 + (k % 2) * 2, by)
+    for i in range(0 if dive is not None else L.get("babies", 0)):
         bx = round(12 + 12 * math.sin(t / (5 + i) + i * 1.7))
         by = [3, 15, 3, 15][i] + (t // 2 + i) % 2 * (1 if i % 2 == 0 else -1)
         c.sprite(half(WHALE[2:], 2), bx, by)
@@ -975,6 +1057,55 @@ def draw_pet(L, hat, t):
             dx, rows = HATS[hat]
             mini = half(rows)
             c.sprite(mini, bx + dx // 2, by - len(mini))
+    ev, f = L.get("event") or (None, 0)
+    if ev == "scientists":
+        for j, (tx, ty) in enumerate(((27, y0 + 2), (31, y0 + 7))):
+            dx_ = glide(f + 3 * j, 40, tx)
+            dy_ = ty + (f // 3 + j) % 2
+            c.sprite([".WW..", "WCCW.", ".YYYN", ".Y.Y."] if j else [".WW.", "WCCW", ".YYY", ".Y.Y"], dx_, dy_)
+            if f % 8 < 4:
+                c.set(dx_ + 1, dy_ - 2 - f % 4, PAL["I"])
+    elif ev == "seagull":
+        gx, gy = glide(f, 40, x0 + 21), glide(f, -4, y0 - 1)
+        c.sprite([".W.", "WWW", ".Y."] if 12 <= f < 36 else (["W.W", ".W.", ".Y."] if f % 2 else ["...", "WWW", ".Y."]), gx, gy)
+    elif ev == "bottle":
+        c.sprite(["..N..", ".gIg.", ".gIg.", ".ggg."] if f < 12 or f >= 36 else ["..N..", ".gIg.", "MMMMM", ".ggg."], glide(f, 40, 29), y0 + 5 + f // 4 % 2)
+    elif ev == "song":
+        for j in range(3):
+            ny = y0 - (f + 6 * j) % 12
+            if ny > -2:
+                c.sprite(["Y.", "Y.", "YY"] if j % 2 else [".YY", ".Y.", "YY."], x0 + 4 + 5 * j + (f // 3 + j) % 2, ny)
+    elif ev == "duck":
+        c.sprite([".YY.", "YYYO", "YYY.", ".YY."], 40 - f, y0 + 7 + f // 3 % 2)
+    elif ev == "fisher":
+        bx = 40 - f
+        c.sprite(["...N...", "NNNNNNN", ".NNNNN."], bx, 0)
+        for yy in range(3, y0 + 1):
+            c.set(bx + 3, yy, PAL["g"])
+        c.sprite(["g.", ".g"], bx + 3, y0 + 1)
+    elif ev == "census":
+        c.sprite([".WW..", "WCCW.", ".YYYN", ".Y.Y."], glide(f, 40, 30), y0 + 1 + f // 4 % 2)
+        for j, wx in enumerate((1, 12, 22)):
+            if 8 + 8 * j <= f < 44:
+                c.sprite(["....B.B", ".BBBB.B", "BDBBBB.", ".bbbb.."], wx, (f // 3 + j) % 2)
+    elif ev == "vacuum":
+        nx, ny = glide(f, 40, 30), y0 + 4
+        c.sprite([".WW.", "WCCW", "WWWW", ".W.W"], nx + 1, ny - 1)
+        c.rect(nx - 3, ny, 4, 1, PAL["g"])
+        for j in range(6):
+            a = max(0.0, min(1.0, (f - 10 - 4 * j) / 6))
+            if a < 1:
+                bx, by = 2 + 5 * j, 1 + j % 3 * 2
+                c.sprite([".I.", "I.I", ".I."], round(bx + (nx - 4 - bx) * a), round(by + (ny - 1 - by) * a))
+    elif ev == "tide":
+        c.sprite(["R..", "RR.", "N..", "RRR", "WWW", "RRR", ".N."], 31, glide(f, PH + 2, y0 + 1) + f // 4 % 2)
+    elif ev == "weekend":
+        c.sprite(["NNNNN", "NWWWN", "NWRWN", "NNNNN", "..N..", "..N.."], glide(f, 40, 30), y0 + 4)
+        bx = 2 + (f * 2) % 24
+        c.sprite([".RY.", "RYbW", "YbWR", ".WR."], bx, 1 + round(abs(math.sin(f / 3)) * -3) + 3)
+    elif ev == "squid":
+        sx, sy = 30, glide(f, PH + 2, y0 + 3)
+        c.sprite([".VVV.", "VVVVV", "VWVWV", "VVVVV", ["V.V.V", ".V.V."][f % 2], ["V.V.V", "V...V"][f % 2]], sx, sy)
     if "glasses" in P and L["eyes"] != "closed":
         c.sprite(["KKKKKKK", ".KW...."], ex - 2, ey)
     if "tears" in P:
@@ -1404,7 +1535,11 @@ class UI:
         now, t = time.time(), int(time.time() * 4)
         on, pline = peak_line()
         L, hat, main, sub, color, mdim = scene(s.pet, now, t, s.today, on, s.pet_day)
-        L["babies"] = min(s.agents, 4)
+        L["babies"] = min(s.agents, 10)
+        s.dive_t = (getattr(s, "dive_t", 0) or now) if s.agents > 4 else 0
+        if s.dive_t:
+            L["dive"] = min(1.0, (now - s.dive_t) / 1.2)
+            main, sub, color, mdim = "Deep dive", f"{s.agents} agents in the pod", LBLUE, False
         rows = draw_pet(L, hat, t)
         rows[6] = rows[6] + [("", "  "), (f"bold fg:{RED if t % 4 < 2 else AMBER}" if on else f"fg:{GREEN}", pline)]
         rows[4] = rows[4] + [("", "  "), (DIM if mdim else f"bold fg:{color}" if color else "bold", main)]
@@ -1633,6 +1768,7 @@ class UI:
             Window(FormattedTextControl(s.stats), height=3),
         ])
         app = Application(Layout(root, focused_element=inp), key_bindings=kb, full_screen=True, mouse_support=True,
+                          color_depth=ColorDepth.TRUE_COLOR if os.environ.get("COLORTERM") in ("truecolor", "24bit") else None,
                           refresh_interval=0.25, style=Style([]))
         app.ttimeoutlen = app.timeoutlen = 0.05
         return app
@@ -1722,10 +1858,14 @@ class UI:
             if arg in PET_DEMO:
                 s.pet_day, s.show_pet = datetime.date(*PET_DEMO[arg]), True
                 s.set_pet("idle")
+            elif arg in EVENTS:
+                s.set_pet("idle")
+                s.pet["event"], s.show_pet = arg, True
+                threading.Timer(12, lambda: s.pet.pop("event", None)).start()
             elif arg in ("off", "today"):
                 s.pet_day = None
             elif arg:
-                s.note("usage: /pet [" + "|".join(PET_DEMO) + "|today]")
+                s.note("usage: /pet [" + "|".join(list(PET_DEMO) + list(EVENTS)) + "|today]")
             else:
                 s.show_pet = not s.show_pet
         elif cmd == "/cua":
@@ -1803,7 +1943,8 @@ class UI:
                               "\n".join(f"- {k}: {d[:200]}" for k, d in skills.items()), ["skill"], skill=("string", "skill name"), args=("string", "optional arguments")))
         if s.conf.get("effort") == "ultra":
             extra.append(spec("Agent", "Launch a sub-agent that works on its own with the same tools and returns one final report. "
-                              "Put several Agent calls in one step to run them in parallel. Use for independent research, "
+                              "Put several Agent calls in one step to run them in parallel: at most 5 at once, more (hard max 10) only "
+                              "when the user explicitly asks for that many. Use for independent research, "
                               "exploration, or side tasks; give each a complete, self-contained prompt.", ["description", "prompt"],
                               description=("string", "3-5 word label"), prompt=("string", "the full task")))
         if s.mode == 1:
@@ -2210,8 +2351,13 @@ class UI:
                     raise RuntimeError(f"{r.status_code} {r.text[:300]}")
                 j = r.json()
                 u = j.get("usage") or {}
-                s.cost += float(u.get("cost") or (j.get("x_nanogpt_pricing") or {}).get("costUsd") or s.price(u.get("prompt_tokens", 0), u.get("completion_tokens", 0)))
-                s.tot_tokens += u.get("total_tokens", 0)
+                pt, ct = u.get("prompt_tokens", 0), u.get("completion_tokens", 0)
+                cache = u.get("cache_read_input_tokens") or (u.get("prompt_tokens_details") or {}).get("cached_tokens") or 0
+                s.cost += float(u.get("cost") or (j.get("x_nanogpt_pricing") or {}).get("costUsd") or s.price(pt, ct, cache))
+                s.tot_tokens += pt + ct
+                s.out_total += ct
+                s.prompt_total += pt
+                s.cache_total += cache
                 m = j["choices"][0]["message"]
                 msg = {"role": "assistant", "content": m.get("content") or ""}
                 if m.get("reasoning_content"):
@@ -2238,6 +2384,10 @@ class UI:
 
         seq = [tc for tc in tcs if tc["function"]["name"] == "Bash"]
         par = [tc for tc in tcs if tc["function"]["name"] not in ("Bash", "ExitPlanMode")]
+        room = agent_cap(s.msgs) - s.agents
+        for tc in [tc for tc in par if tc["function"]["name"] == "Agent"][max(0, room):]:
+            par.remove(tc)
+            res[tc["id"]] = f"not launched: at most {agent_cap(s.msgs)} sub-agents may run at once (5 by default; the user can allow up to 10 by asking)"
         last = [tc for tc in tcs if tc["function"]["name"] == "ExitPlanMode"]
         ts = [threading.Thread(target=work, args=(tc,)) for tc in par]
         for t in ts:
@@ -2411,20 +2561,25 @@ def selftest():
     u = {"role": "user", "content": "hi"}
     assert [m.get("tool_call_id") for m in heal([a, t("x"), u])] == [None, "x", "y", None]
     assert heal([a, t("x"), t("y"), u]) == [a, t("x"), t("y"), u] and heal([t("z"), u]) == [u] and len(heal([a])) == 3
+    assert agent_cap([{"role": "user", "content": "fix it"}]) == 5 and agent_cap([{"role": "user", "content": "use 8 agents"}]) == 8
+    assert agent_cap([{"role": "user", "content": "launch 50 sub-agents"}]) == 10 and agent_cap([{"role": "user", "content": "2 agents"}]) == 5
     assert ZODIAC[2026 % 12] == "Horse" and mood(D(2027, 10, 31))[0] == "witch" and "sun" in mood(D(2027, 7, 1))[1]
     assert pretty("deepseek/deepseek-v4.1-flash-1214-uncensored") == "DeepSeek V4.1 Flash Uncensored"
     bar = threading.Barrier(2, timeout=2)
 
     class X:
-        cancel, cur = False, lambda self: {}
+        cancel, cur, msgs, agents = False, lambda self: {}, [], 0
         execute = lambda self, fn: (bar.wait(), fn["name"])[1]
     tcs = [{"id": "a", "function": {"name": "Read", "arguments": "{}"}},
            {"id": "b", "function": {"name": "WebFetch", "arguments": "{}"}}]
     assert UI.execute_calls(X(), tcs) == {"a": "Read", "b": "WebFetch"}
+    bar = threading.Barrier(5, timeout=2)
+    got = UI.execute_calls(X(), [{"id": str(i), "function": {"name": "Agent", "arguments": "{}"}} for i in range(7)])
+    assert [got[str(i)] for i in range(5)] == ["Agent"] * 5 and got["6"].startswith("not launched")
     seen = []
 
     class Y:
-        cancel, cur = False, lambda self: {}
+        cancel, cur, msgs, agents = False, lambda self: {}, [], 0
 
         def execute(self, fn):
             if fn["name"] == "Bash":
